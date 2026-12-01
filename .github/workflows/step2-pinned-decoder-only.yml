@@ -1,0 +1,47 @@
+name: Step2 pinned decoder-only verification
+on:
+  push:
+    branches: [ci/step2-pinned-decoder-only]
+    paths: ['.github/workflows/step2-pinned-decoder-only.yml']
+permissions: {}
+jobs:
+  decoder-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Pinned public source and locked real dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          t=$(mktemp -d)
+          trap 'rm -rf "$t"' EXIT
+          git clone --quiet --no-checkout https://github.com/hacker-fab/step2.git "$t/src"
+          cd "$t/src"
+          git checkout --quiet --detach f029238a7eaf5d56ffb62e8da504b5a8f809b308
+          test "$(git rev-parse HEAD)" = f029238a7eaf5d56ffb62e8da504b5a8f809b308
+          test "$(git hash-object step2/dlpc6540.py)" = bd8f62070658b875c6fbdfd901096eacdb75ad6a
+          test "$(git hash-object test/test_dlpc6540.py)" = 92ea6e037460727a0ed8622fc1fa38f112e16e38
+          test "$(git hash-object uv.lock)" = 6e5a949f0a7bc1cda5654938f76d9b70755869a5
+          test "$(git hash-object pyproject.toml)" = bc35e9d429be2d4c17d921672e1b177fafe2567b
+          python3 -m venv "$t/uv-tool"
+          "$t/uv-tool/bin/python" -m pip install --disable-pip-version-check uv==0.9.11
+          export UV_PROJECT_ENVIRONMENT="$t/venv" UV_CACHE_DIR="$t/cache" UV_PYTHON_DOWNLOADS=never PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+          "$t/uv-tool/bin/uv" sync --locked --no-install-project --python "$(command -v python3)"
+          "$t/venv/bin/python" - <<'PY'
+          import pytest, usb.core, usb.util, serial, sys
+          def deny(*args, **kwargs):
+              raise AssertionError("Unexpected hardware API access")
+          usb.core.find = deny
+          usb.core.Device = deny
+          usb.util.find_descriptor = deny
+          serial.Serial = deny
+          class Guard:
+              def pytest_collection_finish(self, session):
+                  assert len(session.items) == 9
+                  assert all("::TestDecodeControllerInfo::" in i.nodeid or "::TestDecodeMode::" in i.nodeid for i in session.items)
+                  assert all("dlpc" not in i.fixturenames for i in session.items)
+                  print("9 decoder-only tests, no hardware fixture selected")
+          print(sys.version)
+          print("pytest", pytest.__version__)
+          sys.exit(pytest.main(["-q", "test/test_dlpc6540.py::TestDecodeControllerInfo", "test/test_dlpc6540.py::TestDecodeMode"], plugins=[Guard()]))
+          PY
