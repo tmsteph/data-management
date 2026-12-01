@@ -28,6 +28,7 @@ jobs:
           "$py" -m pip freeze
           "$py" - <<'PY'
           import os
+          from urllib.parse import urlencode
           from unittest.mock import patch
           os.environ['DJANGO_SETTINGS_MODULE'] = 'webapps.settings'
           from webapps import settings
@@ -38,6 +39,7 @@ jobs:
               from django.core.management import call_command
               from django.contrib.auth import get_user_model
               from django.test import Client
+              from data_management.views import process_search
               from django.test.utils import setup_test_environment
               setup_test_environment()
               call_command('migrate', verbosity=0, interactive=False)
@@ -49,10 +51,15 @@ jobs:
                   ('unknown', {'status': 'Initial', ' Unknown': ' Unknown'}, False),
                   ('valid', {'status': 'Initial', ' ChipList': ' ChipList'}, True),
               ]:
-                  response = client.post('/search/', payload)
+                  response = client.post('/search/', urlencode(payload), content_type='application/x-www-form-urlencoded')
+                  print('POST', label, list(response.wsgi_request.POST.keys()), 'parsed', repr(process_search(response.wsgi_request.POST)), flush=True)
+                  assert dict(response.wsgi_request.POST.items()) == payload, label
                   assert response.status_code == 200, (label, response.status_code)
                   assert any(t.name == 'search.html' for t in response.templates), label
-                  assert bool(response.context.get('forms')) == expected, label
+                  forms = response.context.get('forms') or []
+                  assert bool(forms) == expected, (label, [f['name'] for f in forms])
+                  if expected:
+                      assert [f['name'] for f in forms] == ['ChipList'], label
                   print('PASS', label, 'HTTP', response.status_code, flush=True)
           print('DJANGO_SEARCH_REGRESSION_PASS=3/3; synthetic in-memory DB; no hardware or remote application calls', flush=True)
           PY
