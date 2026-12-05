@@ -1,0 +1,79 @@
+name: Pinned synthetic registration response regression
+on:
+  push:
+    branches: [ci/pinned-registration-regression]
+    paths: ['.github/workflows/pinned-registration-regression.yml']
+permissions:
+  contents: read
+jobs:
+  registration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Compare original and temporary POST-redirect-GET candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          git init -q "$work/source"
+          git -C "$work/source" fetch -q --depth=1 https://github.com/hacker-fab/data-management.git ae5436a33443193fe2ca17a05194e58db2d75034
+          git -C "$work/source" checkout -q --detach FETCH_HEAD
+          cd "$work/source"
+          test "$(git rev-parse HEAD)" = ae5436a33443193fe2ca17a05194e58db2d75034
+          python3 -m venv "$work/venv"
+          py="$work/venv/bin/python"
+          "$py" -m pip --isolated --disable-pip-version-check --no-input install --only-binary=:all: --timeout 15 --retries 0 'Django==5.2.8' 'Pillow==11.3.0' 'requests==2.32.5' 'asgiref==3.10.0' 'sqlparse==0.5.3'
+          "$py" -m pip freeze
+          for mode in baseline candidate; do
+            if [ "$mode" = candidate ]; then
+              "$py" - <<'PY'
+          from pathlib import Path
+          p = Path('data_management/views.py')
+          text = p.read_text()
+          old = '    context = {"message": "Succesful Registration! Welcome to the Hacker Fab Database"}\n    return render(request, "home.html", context)'
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, "    return redirect(reverse('home'))", 1))
+          PY
+            fi
+            MODE="$mode" "$py" - <<'PY'
+          import os
+          from unittest.mock import patch
+          os.environ['DJANGO_SETTINGS_MODULE'] = 'webapps.settings'
+          from webapps import settings
+          settings.DATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}
+          import django
+          with patch('socket.socket.connect', side_effect=AssertionError('External connections forbidden')), patch('requests.sessions.Session.request', side_effect=AssertionError('External HTTP forbidden')):
+              django.setup()
+              from django.core.management import call_command
+              from django.contrib.auth import get_user_model
+              from django.test import Client
+              from django.urls import reverse
+              from data_management.models import Profile
+              call_command('migrate', verbosity=0, interactive=False)
+              user_model = get_user_model()
+              client = Client(enforce_csrf_checks=True)
+              url = reverse('register')
+              payload = dict(username='synthetic-reg', password='Synthetic-test-123!', confirm_password='Synthetic-test-123!', email='synthetic@example.invalid', first_name='Test', last_name='Only')
+              assert client.post(url, payload).status_code == 403
+              assert user_model.objects.count() == 0
+              assert client.get(url).status_code == 200
+              token = client.cookies['csrftoken'].value
+              response = client.post(url, payload, HTTP_X_CSRFTOKEN=token)
+              mode = os.environ['MODE']
+              expected = 200 if mode == 'baseline' else 302
+              print('REGISTRATION', mode, 'HTTP', response.status_code, flush=True)
+              assert response.status_code == expected, response.status_code
+              user = user_model.objects.get(username='synthetic-reg')
+              assert Profile.objects.filter(user=user).count() == 1
+              assert client.session.get('_auth_user_id') == str(user.pk)
+              if mode == 'candidate':
+                  assert response.url == reverse('home'), response.url
+                  assert client.get(response.url).status_code == 200
+                  assert client.get(response.url).status_code == 200
+              assert user_model.objects.count() == 1
+              assert Profile.objects.count() == 1
+              print('REGISTRATION_PASS', mode, 'one account/profile, CSRF enforced, no external calls', flush=True)
+          PY
+          done
+          echo REGISTRATION_COMPARISON_PASS
